@@ -227,8 +227,7 @@ class DataManagerQA(DataManagerPreTrain):
                 chunk_in  = [self.BOS] + chunk_in[:-1]                          # Chunk to start with [BOS]
                 chunk_lbl = [IGNORE]   + chunk_lbl[:-1]                         # Mask out the [BOS] target
                     
-                # Skip chunks with no valid target tokens
-                if all(token == IGNORE for token in chunk_lbl):
+                if all(token == IGNORE for token in chunk_lbl):                 # Skip chunks with no valid target tokens
                     i += T
                     continue
                 

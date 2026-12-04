@@ -1,10 +1,14 @@
 mode: "DiT"   # AR | DiT
 caching_directory:  '.data/'
 checkpoint:         '.weights/DiT-independent-epoch=09-val_loss=1.7500.ckpt'
+checkpoint_ar: '.weights/AR-epoch=13-val_loss=1.2241.ckpt'
+checkpoint_dit: '.weights/moving_sig.ckpt'
     # false 
+    # '.weights/moving_sig.ckpt'
+    # '.weights/AR-epoch=13-val_loss=1.2241.ckpt'
     # '.weights/AR-epoch=07-val_loss=1.3041.ckpt'  # checkpoints/
     # '.weights/DiT-independent-epoch=09-val_loss=1.7500.ckpt'
-inference_only:     False           # true | false
+inference_only:     false           # true | false
 
 backbone:
     B: 2                            # ◀ batch dimension

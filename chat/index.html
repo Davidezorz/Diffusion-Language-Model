@@ -1,0 +1,392 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>UnmaskChat - Model Visualizer</title>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap');
+        
+        body {
+            font-family: 'Inter', -apple-system, sans-serif;
+            background: linear-gradient(135deg, #f6f8fd 0%, #f1f3f8 100%);
+            margin: 0;
+            padding: 0;
+            height: 100vh;
+            display: flex;
+            justify-content: center;
+            color: #1f2937;
+        }
+
+        .chat-wrapper {
+            width: 100%;
+            max-width: 800px;
+            height: 100%;
+            display: flex;
+            flex-direction: column;
+            padding: 20px;
+            box-sizing: border-box;
+            transition: all 0.5s cubic-bezier(0.4, 0, 0.2, 1);
+        }
+
+        .chat-wrapper.empty-state {
+            justify-content: center;
+        }
+        .chat-wrapper.active-state {
+            justify-content: flex-end;
+        }
+
+        .hero {
+            text-align: center;
+            transition: all 0.5s ease;
+            margin-bottom: 30px;
+        }
+        .active-state .hero {
+            display: none;
+        }
+        .hero h1 {
+            font-size: 3.5rem;
+            font-weight: 800;
+            margin: 0 0 10px 0;
+            letter-spacing: -1px;
+            background: linear-gradient(90deg, #3b82f6, #8b5cf6);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+        .hero p {
+            color: #6b7280;
+            font-size: 1.1rem;
+            margin-bottom: 25px;
+        }
+
+        .controls {
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            gap: 15px;
+            background: white;
+            padding: 15px 25px;
+            border-radius: 20px;
+            box-shadow: 0 10px 30px rgba(0,0,0,0.03);
+            border: 1px solid rgba(255,255,255,0.8);
+            width: fit-content;
+            margin: 0 auto;
+        }
+        .active-state .controls {
+            flex-direction: row;
+            padding: 10px 20px;
+            margin: 0 auto 20px auto;
+            border-radius: 100px;
+        }
+        select {
+            appearance: none;
+            background: #f3f4f6;
+            border: none;
+            padding: 10px 35px 10px 20px;
+            border-radius: 12px;
+            font-family: inherit;
+            font-size: 14px;
+            font-weight: 600;
+            color: #374151;
+            cursor: pointer;
+            outline: none;
+            background-image: url("data:image/svg+xml,%3Csvg width='12' height='12' viewBox='0 0 24 24' fill='none' xmlns='http://www.w3.org/2000/svg'%3E%3Cpath d='M6 9L12 15L18 9' stroke='%23374151' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+            background-repeat: no-repeat;
+            background-position: right 15px center;
+        }
+        
+        .settings-bar {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            font-size: 14px;
+            font-weight: 500;
+            color: #4b5563;
+        }
+        input[type="range"] {
+            accent-color: #8b5cf6;
+            cursor: pointer;
+        }
+
+        .messages {
+            flex: 1;
+            overflow-y: auto;
+            display: none;
+            flex-direction: column;
+            gap: 24px;
+            padding: 20px 0;
+            scrollbar-width: none;
+        }
+        .messages::-webkit-scrollbar { display: none; }
+        .active-state .messages {
+            display: flex;
+        }
+
+        .message {
+            max-width: 80%;
+            line-height: 1.6;
+            white-space: pre-wrap;
+            font-size: 1rem;
+            animation: fadeIn 0.3s ease-out;
+        }
+        @keyframes fadeIn { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: translateY(0); } }
+        
+        .user-msg {
+            background: #f3f4f6;
+            color: #111827;
+            padding: 14px 20px;
+            border-radius: 24px 24px 4px 24px;
+            align-self: flex-end;
+        }
+        .ai-msg {
+            background: transparent;
+            color: #111827;
+            align-self: flex-start;
+            padding: 10px 0;
+        }
+
+        .input-container {
+            position: relative;
+            background: white;
+            border-radius: 26px;
+            box-shadow: 0 4px 20px rgba(0, 0, 0, 0.05), 0 1px 3px rgba(0,0,0,0.05);
+            border: 1px solid #e5e7eb;
+            display: flex;
+            align-items: flex-end;
+            padding: 8px 8px 8px 20px;
+            transition: all 0.2s ease;
+        }
+        .input-container:focus-within {
+            box-shadow: 0 4px 25px rgba(0, 0, 0, 0.08);
+            border-color: #d1d5db;
+        }
+
+        textarea {
+            flex: 1;
+            border: none;
+            background: transparent;
+            resize: none;
+            font-family: inherit;
+            font-size: 1rem;
+            padding: 10px 0;
+            margin-right: 10px;
+            max-height: 200px;
+            line-height: 1.5;
+            outline: none;
+            color: #111827;
+            overflow-y: hidden;
+        }
+        textarea::placeholder { color: #9ca3af; }
+
+        button {
+            width: 36px;
+            height: 36px;
+            border-radius: 50%;
+            background: #111827;
+            color: white;
+            border: none;
+            cursor: pointer;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            transition: background 0.2s ease, transform 0.1s;
+            flex-shrink: 0;
+            margin-bottom: 4px;
+        }
+        button:hover:not(:disabled) { background: #374151; }
+        button:active:not(:disabled) { transform: scale(0.95); }
+        button:disabled { background: #e5e7eb; color: #9ca3af; cursor: not-allowed; }
+        
+        button svg {
+            width: 16px;
+            height: 16px;
+            fill: none;
+            stroke: currentColor;
+            stroke-width: 2;
+            stroke-linecap: round;
+            stroke-linejoin: round;
+        }
+
+        .cursor::after { content: '▋'; animation: blink 1s step-start infinite; color: #8b5cf6; font-size: 0.9em;}
+        @keyframes blink { 50% { opacity: 0; } }
+    </style>
+</head>
+<body>
+
+<div class="chat-wrapper empty-state" id="chat-wrapper">
+    
+    <div class="hero" id="hero">
+        <h1>UnmaskChat</h1>
+        <p>Real-time visualizer for AR and Diffusion models</p>
+        
+        <div class="controls" id="controls">
+            <select id="mode-selector">
+                <option value="ar">Autoregressive (AR)</option>
+                <option value="diffusion">Diffusion (DiT)</option>
+            </select>
+            
+            <div class="settings-bar" id="diffusion-settings" style="display: none;">
+                <label for="steps-slider">Steps: <strong id="steps-label">20</strong></label>
+                <input type="range" id="steps-slider" min="5" max="100" value="20">
+            </div>
+        </div>
+    </div>
+
+    <div class="messages" id="chat-box"></div>
+
+    <div class="input-container">
+        <textarea id="prompt-input" rows="1" placeholder="Message MaskChat..." autocomplete="off"></textarea>
+        <button id="send-btn">
+            <svg viewBox="0 0 24 24"><line x1="22" y1="2" x2="11" y2="13"></line><polygon points="22 2 15 22 11 13 2 9 22 2"></polygon></svg>
+        </button>
+    </div>
+</div>
+
+<script>
+    const chatWrapper = document.getElementById('chat-wrapper');
+    const chatBox = document.getElementById('chat-box');
+    const promptInput = document.getElementById('prompt-input');
+    const sendBtn = document.getElementById('send-btn');
+    const modeSelector = document.getElementById('mode-selector');
+    const diffusionSettings = document.getElementById('diffusion-settings');
+    const stepsSlider = document.getElementById('steps-slider');
+    const stepsLabel = document.getElementById('steps-label');
+    const controls = document.getElementById('controls');
+
+    modeSelector.addEventListener('change', (e) => {
+        if (e.target.value === 'diffusion') {
+            diffusionSettings.style.display = 'flex';
+        } else {
+            diffusionSettings.style.display = 'none';
+        }
+    });
+
+    stepsSlider.addEventListener('input', (e) => {
+        stepsLabel.innerText = e.target.value;
+    });
+
+    promptInput.addEventListener('input', function() {
+        this.style.height = 'auto';
+        this.style.height = (this.scrollHeight) + 'px';
+        
+        const container = this.parentElement;
+        if (this.scrollHeight > 50) {
+            container.style.borderRadius = '16px';
+        } else {
+            container.style.borderRadius = '26px';
+        }
+    });
+
+    promptInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' && !e.shiftKey) {
+            e.preventDefault();
+            sendMessage();
+        }
+    });
+
+    let chatHistory = [];
+    let isFirstMessage = true;
+
+    async function sendMessage() {
+        const text = promptInput.value.trim();
+        if (!text) return;
+
+        if (isFirstMessage) {
+            chatWrapper.classList.remove('empty-state');
+            chatWrapper.classList.add('active-state');
+            chatWrapper.insertBefore(controls, chatBox);
+            isFirstMessage = false;
+        }
+
+        appendMessage(text, 'user-msg');
+        chatHistory.push({ role: 'user', content: text });
+        
+        promptInput.value = '';
+        promptInput.style.height = 'auto'; 
+        promptInput.parentElement.style.borderRadius = '26px';
+        sendBtn.disabled = true;
+
+        const aiMessageDiv = appendMessage('', 'ai-msg cursor');
+        const mode = modeSelector.value;
+        const steps = parseInt(stepsSlider.value, 10);
+        let aiFullResponse = ""; 
+
+        try {
+            const response = await fetch('http://127.0.0.1:8000/chat', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ 
+                    messages: chatHistory, 
+                    mode: mode, 
+                    max_tokens: 50,
+                    diffusion_steps: steps 
+                })
+            });
+
+            if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
+
+            const reader = response.body.getReader();
+            const decoder = new TextDecoder("utf-8");
+            let buffer = "";
+
+            while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+
+                buffer += decoder.decode(value, { stream: true });
+                
+                let boundary = buffer.indexOf('\n\n');
+                while (boundary !== -1) {
+                    let chunk = buffer.slice(0, boundary);
+                    buffer = buffer.slice(boundary + 2);
+
+                    if (chunk.startsWith("data: ")) {
+                        const dataStr = chunk.slice(6);
+                        
+                        try {
+                            const data = JSON.parse(dataStr);
+                            
+                            if (data.action === 'append') {
+                                aiMessageDiv.innerText += data.text;
+                                aiFullResponse += data.text;
+                            } else if (data.action === 'replace') {
+                                aiMessageDiv.innerText = data.text;
+                                aiFullResponse = data.text;
+                            }
+                            
+                            chatBox.scrollTop = chatBox.scrollHeight;
+                        } catch (e) {
+                            console.error("Failed to parse JSON chunk:", dataStr, e);
+                        }
+                    }
+                    boundary = buffer.indexOf('\n\n');
+                }
+            }
+        } catch (error) {
+            console.error("Stream failed:", error);
+            aiMessageDiv.innerText += "\n[Connection error or stream closed]";
+        } finally {
+            if (aiFullResponse.trim() !== "") {
+                chatHistory.push({ role: 'assistant', content: aiFullResponse });
+            }
+            
+            aiMessageDiv.classList.remove('cursor');
+            sendBtn.disabled = false;
+            promptInput.focus();
+        }
+    }
+
+    function appendMessage(text, className) {
+        const div = document.createElement('div');
+        div.className = `message ${className}`;
+        div.innerText = text;
+        chatBox.appendChild(div);
+        chatBox.scrollTop = chatBox.scrollHeight;
+        return div;
+    }
+
+    sendBtn.addEventListener('click', sendMessage);
+</script>
+
+</body>
+</html>

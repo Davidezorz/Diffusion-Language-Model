@@ -430,7 +430,8 @@ class Diffusion(L.LightningModule):
         num_steps=100,
         eps=1e-5,
         temperature=1.0,
-        evaluation_elements=None
+        evaluation_elements=None,
+        yield_step=False
     ):
         """
         Generate a response conditioned on a prompt using reverse diffusion.
@@ -493,7 +494,7 @@ class Diffusion(L.LightningModule):
                 ans_start_idx=ans_start_idx,
                 temperature  =temperature,
             )
-
+            if yield_step: yield x
             if evaluation_elements is not None:
                 evaluator, target_labels = evaluation_elements
                 last_hidden = self.backbone.last_hidden                         # B T C
@@ -516,6 +517,9 @@ class Diffusion(L.LightningModule):
         final_tokens = final_logits.argmax(dim=-1)                              # last stpe unmask everything
         x = torch.where(gen_mask, final_tokens, x)
 
+        if yield_step: 
+            print(torch.argwhere(x==self.tokenizer.eos_token_id))
+            yield x
         return x
 
 

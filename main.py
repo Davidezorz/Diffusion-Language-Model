@@ -230,6 +230,10 @@ def main():
         "jhu-clsp/ettin-decoder-150m",
     )
 
+    print(f"mask id: {tokenizer.mask_token_id}") # 50284
+    print(f"eos  id: {tokenizer.eos_token_id}")  # 50282
+    print(f"pad  id: {tokenizer.pad_token_id}")  # 50283
+
     # -------------------------------------------------------------------------
     # Dataset loading and train/validation split
     # -------------------------------------------------------------------------
@@ -560,6 +564,11 @@ def main():
             generated[0],
             skip_special_tokens=True,
         ))
+
+        print(generated[0])
+        print(f"generated shape: {generated[0].shape}")
+        print(f"where eos: {torch.argwhere(generated[0]==tokenizer.eos_token_id) }")
+        print("-"*80)
 
 
 if __name__ == '__main__':
