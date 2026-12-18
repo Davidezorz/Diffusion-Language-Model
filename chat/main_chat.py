@@ -64,7 +64,7 @@ def load_model(target_mode: str):
                 torch.mps.empty_cache()
         
         # 2. Load Config & Device
-        config = OmegaConf.load("config.yaml")
+        config = OmegaConf.load("configs/config.yaml")
         GLOBAL_DEVICE = utils.utils.getDevice()
 
         print(f"Loading {target_mode} model on {GLOBAL_DEVICE}...")
@@ -110,7 +110,7 @@ def load_model(target_mode: str):
         checkpoint_path = config.get("checkpoint_ar") if target_mode == "AR" else config.get("checkpoint_dit")
         
         if not checkpoint_path:
-            raise ValueError(f"Missing checkpoint path in config.yaml for {target_mode}!")
+            raise ValueError(f"Missing checkpoint path in configs/config.yaml for {target_mode}!")
 
         # 4. Load the weights
         GLOBAL_MODEL = MODELS[target_mode].load_from_checkpoint(
@@ -125,8 +125,8 @@ def load_model(target_mode: str):
 async def lifespan(app: FastAPI):
     torch.set_float32_matmul_precision("high")
     
-    # Load the default model based on whatever is set as "mode: " in config.yaml
-    config = OmegaConf.load("config.yaml")
+    # Load the default model based on whatever is set as "mode: " in configs/config.yaml
+    config = OmegaConf.load("configs/config.yaml")
     initial_mode = config.mode if config.mode in ["AR", "DiT"] else "AR"
     
     # Run the model loader in a background thread to not block FastAPI startup

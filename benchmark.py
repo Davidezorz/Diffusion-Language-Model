@@ -525,7 +525,7 @@ class DiffusionTrajectoryEvaluator:
         return df_traj
 
 class BenchmarkManager:
-    def __init__(self, config_path="config.yaml"):
+    def __init__(self, config_path="configs/config.yaml"):
         self.config = OmegaConf.load(config_path)
         self.caching_dir = self.config.caching_directory 
         self.device = getDevice()
@@ -1211,7 +1211,7 @@ class GraphsGenerator:
 
 
 if __name__ == "__main__":
-    manager = BenchmarkManager(config_path="config.yaml")
+    manager = BenchmarkManager(config_path="configs/config.yaml")
 
     manager.tokenize_and_group()
     #manager.build_token_dataframe(save_filename="benchmark_tokens.pkl")

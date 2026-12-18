@@ -85,7 +85,7 @@ def chat_interface(model, device="cpu"):
 def main():
     print(f'{banner}\n')
     
-    config = OmegaConf.load("config.yaml")                                      # get the config
+    config = OmegaConf.load("configs/config.yaml")                              # get the config
     mode   = config.mode
 
     backbones = {"AR": AR,  "BERT": BERT,      "DiT": DiT}
