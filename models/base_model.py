@@ -7,6 +7,8 @@ from einops import rearrange, repeat
 
 import warnings
 
+from utils.precision import fp32_region
+
 try:
     import flash_attn
     import flash_attn.layers.rotary
@@ -45,8 +47,11 @@ class Rotary(torch.nn.Module):
         self.register_buffer("sin", None, persistent=False)
         
 
-    def forward(self, x):
-        T = x.shape[1]
+    def forward(self, x, positions=None):
+        """cos, sin: 1 T 3 1 c for the positions 0..T-1 of x, or B T 3 1 c for
+        the given positions (B T: the position of every token, e.g. a token
+        placed after the sequence that keeps the position it has in it)."""
+        T = x.shape[1] if positions is None else int(positions.max()) + 1
         dtype = self.inv_freq.dtype
 
         if self.T_cached < T:
@@ -62,7 +67,10 @@ class Rotary(torch.nn.Module):
             
             self.T_cached = T                                                   # update T_cached
 
-        cos = self.cos[:, :T, :, :, :]                                          # ◀─┬ cut based on the 
+        if positions is not None:                                               # ◀── one row per token
+            return self.cos[0, positions], self.sin[0, positions]               #     B T 3 1 c
+
+        cos = self.cos[:, :T, :, :, :]                                          # ◀─┬ cut based on the
         sin = self.sin[:, :T, :, :, :]                                          # ◀─╯ token length
 
         return cos, sin
@@ -107,8 +115,9 @@ class LayerNorm(nn.Module):
     
     
     def forward(self, x):
-        x = F.layer_norm(x.float(), [self.C])
-        return x * self.scale[None, None, :] #+ self.bias[None, None, :]
+        with fp32_region(x.device.type):                                        # ◀ always fp32, also under autocast
+            x = F.layer_norm(x.float(), [self.C])                               #   (as in MDLM)
+            return x * self.scale[None, None, :] #+ self.bias[None, None, :]
 
 
 
@@ -146,32 +155,44 @@ class MultiHeadAttention(nn.Module):
         self.is_causal = is_causal
         
 
-    def forward(self, x, rotary_cos_sin, seqlens):
-        """ 
+    def forward(self, x, rotary_cos_sin, seqlens, attn_mask=None):
+        """
         x:              B, T C, tensor input
         rotary_cos_sin: cosine and sine tensor from Rotary class
-        seqlens:        B T, how long is each sequence 
+        seqlens:        B T, how long is each sequence
+        attn_mask:      B 1 T T bool, optional: True where the query (row) may
+                        attend to the key (column), for patterns other than
+                        bidirectional / causal (e.g. block causal). Every row
+                        needs at least one True
         """
-        attention = self.attention                                              #  ╭ if we are not on a cuda device
-        if x.device.type != 'cuda': attention = self._attention_sdpa            # ◀╯ we cannot use flash_atten
-                                              
         qkv = self.W_qkv(x)                                                     # B T (three C)
+
+        per_token_positions = rotary_cos_sin is not None and \
+                              rotary_cos_sin[0].shape[0] > 1                    # B T 3 1 c (Rotary positions)
+        attention = self.attention                                              #  ╭ flash_attn needs a cuda device
+        if x.device.type != 'cuda' or \
+           qkv.dtype not in (torch.float16, torch.bfloat16) or \
+           attn_mask is not None or per_token_positions:                        #  │ and half precision inputs, it has
+            attention = self._attention_sdpa                                    # ◀╯ no custom mask, shared positions
+
         qkv = rearrange(qkv, 'B T (three H c) -> B T three H c',                # B T three H c
                         three=3, H=self.H)
-        
-        x = attention(qkv, rotary_cos_sin, seqlens)                             # B T C 
-        x = self.dropout(self.W_o(x))                                           # B T C 
 
-        return x    
+        x = attention(qkv, rotary_cos_sin, seqlens, attn_mask)                  # B T C
+        x = self.dropout(self.W_o(x))                                           # B T C
 
-        
-    def _attention_sdpa(self, qkv, rotary_cos_sin, seqlens):
+        return x
+
+
+    def _attention_sdpa(self, qkv, rotary_cos_sin, seqlens, attn_mask=None):
         B, T, _, H, c = qkv.shape 
         is_causal = self.is_causal
 
         if rotary_cos_sin is not None:
-            cos, sin = rotary_cos_sin                                           #  ╭ rotary positional embedding 
-            qkv = qkv * cos + rotate_half(qkv) * sin                            # ◀╯ B T three H c  
+            cos, sin = rotary_cos_sin                                           #  ╭ rotary positional embedding,
+            with fp32_region(qkv.device.type):                                  #  │ computed in fp32 (as in MDLM);
+                qkv = qkv.float()                                               #  │ SDPA casts back to the autocast
+                qkv = qkv * cos + rotate_half(qkv) * sin                        # ◀╯ dtype. B T three H c
 
         qkv = rearrange(qkv, 'B T three H c -> three B H T c')
         q, k, v = qkv.unbind(dim=0)                                             # B three H S c -> 3 * B H T c
@@ -190,6 +211,12 @@ class MultiHeadAttention(nn.Module):
             mask = mask.bool()
             is_causal = False
 
+        if attn_mask is not None:                                               # custom pattern, combined with
+            if is_causal:                                                       # the causal and seqlens masks
+                attn_mask = attn_mask & ~self._create_causal_mask(T, q.device)
+            mask = attn_mask if mask is None else mask & attn_mask
+            is_causal = False
+
         x = F.scaled_dot_product_attention(
             q, k, v, 
             attn_mask=mask, 
@@ -199,7 +226,8 @@ class MultiHeadAttention(nn.Module):
         return rearrange(x, 'B H T c -> B T (H c)')                             # B T C
 
 
-    def _attention_flash_lib(self, qkv, rotary_cos_sin, seqlens):
+    def _attention_flash_lib(self, qkv, rotary_cos_sin, seqlens, attn_mask=None):
+        # attn_mask is always None here: forward uses SDPA for custom masks
         B, T, _, H, c = qkv.shape
         device        = qkv.device
 
@@ -207,7 +235,9 @@ class MultiHeadAttention(nn.Module):
             cos, sin = rotary_cos_sin                                           #   ╭ rotary positional embedding  
             cos = cos[0, :, 0, 0, :cos.shape[-1]//2].to(qkv.dtype)              # ◀─┤  T c//2
             sin = sin[0, :, 0, 0, :sin.shape[-1]//2].to(qkv.dtype)              # ◀─┤  T c//2
-            qkv = flash_attn.layers.rotary.apply_rotary_emb_qkv_(qkv, cos, sin) # ◀─╯  B T 3 H c
+            with fp32_region(qkv.device.type):                                  #   │  autocast off, as in MDLM
+                qkv = flash_attn.layers.rotary.apply_rotary_emb_qkv_(           # ◀─╯  B T 3 H c
+                    qkv, cos, sin)
         
         qkv = rearrange(qkv, 'B T ... -> (B T) ...')                            # (B T) 3 H c
         
@@ -308,9 +338,9 @@ class Block(nn.Module):
         self.dropout2  = nn.Dropout(p_dropout)
 
 
-    def forward(self, x, rotary_cos_sin, seqlens=None):
-        x = x + self.dropout1(self.attention(self.norm1(x), 
-                              rotary_cos_sin, seqlens))                         # ◀─ add the computed attention of x_as to the original x
+    def forward(self, x, rotary_cos_sin, seqlens=None, attn_mask=None):
+        x = x + self.dropout1(self.attention(self.norm1(x),
+                              rotary_cos_sin, seqlens, attn_mask))              # ◀─ add the computed attention of x_as to the original x
         x = x + self.dropout2(self.FFN(self.norm2(x)))                          # ◀─ Add the computed FFN of x_as to the previous x
 
         return x

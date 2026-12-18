@@ -6,6 +6,7 @@ import torch.nn.functional as F
 from einops import rearrange, repeat
 
 from models.base_model import *
+from utils.precision import fp32_region
 
 
 
@@ -50,11 +51,12 @@ class TimestepEmbedder(nn.Module):
 
 
     def forward(self, t):
-        args = t[:, None].float() * self.freqs[None]                            # B f_dim//2
-        embedding = torch.cat([torch.cos(args), torch.sin(args)], dim=-1)       # B (f_dim//2)*2 != B f_dim if f_dim is odd
-        embedding = F.pad(embedding, (0, self.f_dim % 2))                       # B f_dim
+        with fp32_region(t.device.type):                                        # ◀ diffusion time embedding kept in
+            args = t[:, None].float() * self.freqs[None]                        #   fp32 (outside the low precision
+            embedding = torch.cat([torch.cos(args), torch.sin(args)], dim=-1)   #   region, as in MDLM)
+            embedding = F.pad(embedding, (0, self.f_dim % 2))                   # B f_dim
 
-        return self.FFN(embedding)                                              # B cond_dim
+            return self.FFN(embedding)                                          # B cond_dim
 
 
 
@@ -232,7 +234,8 @@ class DiT(BaseModel):
 
         rotary_cos_sin = self.rotary(x)
 
-        # with torch.amp.autocast(device_type, dtype=torch.bfloat16):
+        # Mixed precision: the autocast region is opened by Lightning (training) or by
+        # Diffusion.forward (sampling); norms, rotary and time embedding stay fp32 inside it.
         for i, block in enumerate(self.blocks):
             x = block(x, rotary_cos_sin, conditioning, seqlens=seqlens)
         

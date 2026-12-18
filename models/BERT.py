@@ -54,22 +54,27 @@ class BERT(BaseModel):
         self.output.linear.weight = self.embedding.embedding                    # Weight Tying
 
 
-    def last_hidden(self, indices, seqlens=None):
+    def last_hidden(self, indices, seqlens=None, positions=None, attn_mask=None):
+        """
+        positions: B T, optional rotary position of every token (default 0..T-1)
+        attn_mask: B 1 T T bool, optional attention pattern (True = may attend),
+                   see MultiHeadAttention.forward; used by BlockBERT
+        """
         x = self.embedding(indices)
         x = self.embed_norm(x)
 
-        rotary_cos_sin = self.rotary(x)
+        rotary_cos_sin = self.rotary(x, positions)
 
         for i, block in enumerate(self.blocks):
-            x = block(x, rotary_cos_sin, seqlens=seqlens)
-        
-        x = self.final_norm(x)           
+            x = block(x, rotary_cos_sin, seqlens=seqlens, attn_mask=attn_mask)
+
+        x = self.final_norm(x)
         return x
 
 
-    def forward(self, indices, seqlens=None):
-        x = self.last_hidden(indices, seqlens)
-        logits = self.output(x)          
+    def forward(self, indices, seqlens=None, positions=None, attn_mask=None):
+        x = self.last_hidden(indices, seqlens, positions, attn_mask)
+        logits = self.output(x)
         return logits
     
 
