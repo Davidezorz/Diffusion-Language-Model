@@ -1,0 +1,57 @@
+# DiT with the moving-sigmoid schedule and the PAD answer filler: the fine-tune (Dec 5) that made
+# the "sigmoid fine-tuned" model, best checkpoint
+#     checkpoints/padfill/DiT-moving_sigmoid-epoch=00-step=3600-val_loss=2.8390.ckpt
+# It started from the EOS-filler model at step 3900 and ran one epoch (about 6.5 hours).
+# Same data as configs/blockbert_k4.yaml.
+#
+#   python main.py --config_file configs/dit_padfill.yaml   # refused while checkpoints/padfill/last.ckpt
+#                                                           # exists: set training.checkpoint_dir=<folder>
+
+mode: "DiT"                         # AR | DiT | BlockBERT
+caching_directory:  '.data/'
+checkpoint:         '.weights/eosfill-step3900.ckpt'
+inference_only:     false           # true: no training, only the test answers of `checkpoint`
+
+backbone:
+    B: 2                            # ◀ batch dimension
+    T: 768                          # ◀ context window AR (unused here)
+    T_ctx: 768                      # ◀ context window   Diffusion
+    T_ans: 256                      # ◀ denoising window Diffusion
+    C: 768                          # ◀ embedding dimension
+    N: 22                           # ◀ number of blocks
+    H: 12                           # ◀ number of heads
+
+training:
+    max_epochs: 1
+    max_time: "00:07:00:00"         # "DD:HH:MM:SS" of training, resumed runs included
+    checkpoint_dir: "checkpoints/padfill"
+    resume: false                   # true: continue the run in <checkpoint_dir>/last.ckpt
+    last_every_n_steps: 200
+    limit_train_batches: 1.0
+    limit_val_batches: 1.0
+    val_check_interval: 2400        # validate every 2400 batches = 300 optimizer steps
+
+    precision: "auto"               # 32-true on the RTX 2070 SUPER
+    max_conversations: 40000        # stream only the first 40 000 conversations (already cached)
+    generation_monitor: true
+
+    log_every_n_steps: 1
+
+    debug_subset_size: null         # null: all the training samples
+    validation_subset_size: 500
+
+    validation_fraction: 0.05
+    accumulate_grad_batches: 8
+    seed: 42
+
+    learning_rate: 0.00005
+    warmup_steps: 200
+
+diffusion:
+    noise_schedule: "loglinear"
+    corruption_type: "moving_sigmoid"      # independent | position | moving_sigmoid
+    position_gamma: 0.2
+    position_loss_weighting: false
+    sigmoid_k: 15
+    calibrated_sigmoid: true
+    answer_fill: "pad"              # pad | eos: token filling the answer block after the answer's EOS
