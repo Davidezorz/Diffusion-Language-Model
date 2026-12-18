@@ -7,6 +7,8 @@ import transformers
 from transformers import AutoTokenizer
 from transformers import AutoModelForCausalLM
 
+import utils.precision as precision
+
 
 
 
@@ -14,10 +16,11 @@ from transformers import AutoModelForCausalLM
 class  GPT(L.LightningModule):
 
     def __init__(self, backbone, tokenizer, learning_rate=5e-5,
-                warmup_steps=1000,):
+                warmup_steps=1000, precision="32-true"):
         
         super().__init__()
         self.weights_folder = '.weights/'
+        self.autocast_precision = precision                                     # see utils/precision.py
 
         self.tokenizer = tokenizer
         if self.tokenizer.bos_token_id is None:
@@ -68,6 +71,14 @@ class  GPT(L.LightningModule):
         super().optimizer_step(*args, **kwargs)
 
 
+    def _logits(self, ids, seqlens=None):
+        """Backbone in the configured precision, logits returned in fp32 (as in
+        MDLM, the log-softmax / cross entropy is not done in low precision)."""
+        with precision.autocast(ids.device.type, self.autocast_precision):
+            logits = self.backbone(ids, seqlens)
+        return logits.float()
+
+
     def training_step(self, batch, batch_idx):
         loss = self.loss(batch)
 
@@ -90,7 +101,7 @@ class  GPT(L.LightningModule):
         if seqlens is not None:
             seqlens = seqlens.sum(dim=-1) if seqlens.sum() != B*T else None
 
-        logits = self.backbone(inputs, seqlens)
+        logits = self._logits(inputs, seqlens)
         B, T, V = logits.shape
 
         targets = outputs.clone()
@@ -128,7 +139,7 @@ class  GPT(L.LightningModule):
         if seqlens is not None:
             seqlens = seqlens.sum(dim=-1) if seqlens.sum() != B*T else None
 
-        logits = self.backbone(inputs, seqlens)
+        logits = self._logits(inputs, seqlens)
         B, T, V = logits.shape
 
         targets = outputs.clone()
@@ -219,7 +230,7 @@ class  GPT(L.LightningModule):
     def generate_(self, ids, n_tokens, temperature=1):
         for _ in range(n_tokens):
             
-            logits = self.backbone(ids)                                         # get the logits
+            logits = self._logits(ids)                                         # get the logits
             logits = logits[:, -1, :]                                           # B C
 
             probs = F.softmax(logits/temperature, dim=-1)                       # apply softmax to get probabilities
@@ -236,7 +247,7 @@ class  GPT(L.LightningModule):
         unfinished = torch.ones(B, dtype=torch.bool, device=ids.device)
 
         for _ in range(n_tokens):
-            logits = self.backbone(ids)                                         # get the logits
+            logits = self._logits(ids)                                         # get the logits
             logits = logits[:, -1, :]                                           # B C
 
             probs = F.softmax(logits/temperature, dim=-1)                       # apply softmax to get probabilities
@@ -264,7 +275,7 @@ class  GPT(L.LightningModule):
         Yields each newly generated token one by one.
         """
         for _ in range(n_tokens):
-            logits = self.backbone(ids)[:, -1, :] / temperature
+            logits = self._logits(ids)[:, -1, :] / temperature
 
             # Top-K
             v, _ = torch.topk(logits, min(top_k, logits.size(-1)))

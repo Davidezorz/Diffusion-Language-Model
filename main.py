@@ -1,6 +1,13 @@
+import argparse
+import gc
+import glob
+import itertools
+import os
+
 import lightning as L
 import torch
 import datasets
+import textwrap
 
 from omegaconf import OmegaConf
 
@@ -12,12 +19,16 @@ from models.DiT import DiT
 
 from GPT_Lightning import GPT
 from diffusion_lightning import Diffusion
+from block_lightning import BlockBERT
 
 import noise.noise_schedule as noise_schedule
 import noise.masking_schedule as masking_schedule
 
 import data_processing.samplers as samplers
 from utils.transfer_weights import *
+import utils.precision as precision
+from utils.callbacks import (GenerationMonitor, LastCheckpoint, TrainDataPosition,
+                             AtomicCheckpointIO)
 import tests.test as test
 
 from transformers import (
@@ -65,13 +76,35 @@ def load_shakespeare(caching_directory,
 
     return dataset
 
-def load_smoltalk():
-    ds = datasets.load_dataset("HuggingFaceTB/smoltalk",
-                               "all",
-                               split="train[:25%]",                             # TODO: change it back to 'train'
-                               cache_dir=".data"
-                              )
-    return ds
+def load_smoltalk(max_conversations=None, subset_dir=None):
+    """
+    max_conversations=None: first 25% of the train split. NOTE: this downloads
+        the whole dataset (~2 GB of parquet) and converts it to arrow first.
+    max_conversations=N: the train split is STREAMED and only its first N
+        conversations are downloaded (~1.8 MB per 1000) and saved in
+        `subset_dir`; later runs load them from there. The parquet shards are
+        shuffled (every 1000-row group mixes all the smoltalk sources), so the
+        first rows are a representative sample.
+    """
+    if not max_conversations:
+        return datasets.load_dataset("HuggingFaceTB/smoltalk",
+                                     "all",
+                                     split="train[:25%]",                       # TODO: change it back to 'train'
+                                     cache_dir=".data"
+                                    )
+
+    if os.path.isdir(subset_dir):
+        return datasets.load_from_disk(subset_dir)
+
+    print(f"Streaming the first {max_conversations} smoltalk conversations...")
+    stream = datasets.load_dataset("HuggingFaceTB/smoltalk",
+                                   "all",
+                                   split="train",
+                                   streaming=True)
+    rows = list(itertools.islice(stream, max_conversations))
+    datasets.Dataset.from_list(rows).save_to_disk(subset_dir)
+    del rows
+    return datasets.load_from_disk(subset_dir)
 
 def load_smoltal_test():
     ds = datasets.load_dataset("HuggingFaceTB/smoltalk",
@@ -161,8 +194,94 @@ def count_pad(process_tokens,
 
 
 # ╭───────────────────────────────────────────────────────────────────────────╮
+# │                          Configuration                                    │
+# ╰───────────────────────────────────────────────────────────────────────────╯
+
+DEFAULT_CONFIG = os.path.join("configs", "config.yaml")
+
+def load_config(argv=None):
+    """
+    (config file, config): the YAML file chosen with --config_file (its `mode`
+    picks the model), with the key.sub=value arguments applied on top of it:
+
+        python main.py --config_file configs/blockbert_k4.yaml
+        python main.py --config_file configs/blockbert_k4.yaml training.resume=true
+    """
+    parser = argparse.ArgumentParser(
+        description="Train and test the model a config file describes "
+                    "(its mode: AR | DiT | BlockBERT).",
+        epilog="key.sub=value arguments override the config file, "
+               "e.g. training.max_epochs=2 block.k=8")
+    parser.add_argument("-c", "--config_file", "-config_file", default=DEFAULT_CONFIG,
+                        metavar="FILE", help="YAML config file (default: %(default)s)")
+    args, overrides = parser.parse_known_args(argv)
+
+    not_overrides = [arg for arg in overrides if "=" not in arg]
+    if not_overrides:
+        parser.error(f"unrecognized arguments: {' '.join(not_overrides)} "
+                     "(config overrides are written key.sub=value)")
+    if not os.path.isfile(args.config_file):
+        available = ", ".join(sorted(glob.glob(os.path.join("configs", "*.yaml"))))
+        parser.error(f"no config file at {args.config_file} (available: {available})")
+
+    config = OmegaConf.load(args.config_file)
+    absent = object()
+    for override in overrides:                                                  # a typo would add a new key that
+        key = override.split("=", 1)[0]                                         # nothing reads
+        if OmegaConf.select(config, key, default=absent) is absent:
+            print(f"WARNING: {key} is not in {args.config_file}: check its spelling")
+
+    return args.config_file, OmegaConf.merge(config, OmegaConf.from_dotlist(overrides))
+
+
+# ╭───────────────────────────────────────────────────────────────────────────╮
+# │                          Resuming a run                                   │
+# ╰───────────────────────────────────────────────────────────────────────────╯
+
+def find_resume_checkpoint(resume, checkpoint_dir, config_file=DEFAULT_CONFIG):
+    """
+    The checkpoint training continues from, None for a new run.
+
+    training.resume
+      false   new run. Refused if <checkpoint_dir>/last.ckpt exists: that file
+              is the resume point of an earlier run, and the new run would
+              overwrite it
+      true    continue the run saved in <checkpoint_dir>/last.ckpt
+      <path>  continue the run saved in that checkpoint
+    """
+    last_ckpt = os.path.join(checkpoint_dir, "last.ckpt")
+    if resume is True:
+        path = last_ckpt
+    elif resume:
+        path = str(resume)
+    elif os.path.exists(last_ckpt):
+        raise FileExistsError(textwrap.dedent(f"""
+            {last_ckpt} exists: an earlier run can be resumed from it, and a
+            new run would overwrite it.
+              - to continue that run: python main.py --config_file {config_file} training.resume=true
+              - to start a new run:   move or delete {last_ckpt}, or write the
+                                      new run elsewhere: training.checkpoint_dir=<folder>"""))
+    else:
+        return None
+
+    if not os.path.isfile(path):
+        raise FileNotFoundError(f"training.resume: there is no checkpoint at {path}")
+    return path
+
+
+# ╭───────────────────────────────────────────────────────────────────────────╮
 # │                                   Main                                    │
 # ╰───────────────────────────────────────────────────────────────────────────╯
+
+TEST_PROMPTS = [
+    "Can a dog fly?",
+    "What is the capital of France?",
+    "Explain gravity to a ten-year-old.",
+    "Write a Python function that computes the Fibonacci sequence.",
+    "Why is the sky blue?",
+    "What should someone consider before changing jobs?",
+    ]
+
 
 def main(): 
     print('Main online\n')
@@ -185,18 +304,23 @@ def main():
     # -------------------------------------------------------------------------
     # Configuration and runtime setup
     # -------------------------------------------------------------------------
-    config = OmegaConf.load("config.yaml")                                      # get the config
+    config_file, config = load_config()                                         # --config_file FILE key.sub=value ...
     mode = config.mode
-    if mode not in ['AR', 'DiT']:                                             # check if the mode is supported [AR or DiT]
-        raise ValueError("ERROR: supported modes are 'AR' and 'DiT', " + \
+    if mode not in ['AR', 'DiT', 'BlockBERT']:                                  # check if the mode is supported
+        raise ValueError("ERROR: supported modes are 'AR', 'DiT' and 'BlockBERT', " + \
                          f"but '{mode}' was found.")
 
-    print(
-        f"""
+    inference_only = config.get("inference_only", False)                        # train only if set in the config
+    checkpoint_dir = config.training.get("checkpoint_dir", "checkpoints")
+    resume_path    = None if inference_only else find_resume_checkpoint(        # checked before the slow data
+        config.training.get("resume", False), checkpoint_dir, config_file)      # loading
+
+    print(textwrap.dedent(f"""
     ======================================================
     Experiment
     ======================================================
 
+    Config file        : {config_file}
     Mode               : {mode}
     Checkpoint         : {config.checkpoint}
 
@@ -212,19 +336,25 @@ def main():
     Gradient accum.    : {config.training.accumulate_grad_batches}
 
     ======================================================
-    """
+    """)
     )
 
-    BACKBONES = {"AR": AR,  "BERT": BERT,      "DiT": DiT}
-    MODELS    = {"AR": GPT, "BERT": Diffusion, "DiT": Diffusion}
+    BACKBONES = {"AR": AR,  "BERT": BERT,      "DiT": DiT,       "BlockBERT": BERT}
+    MODELS    = {"AR": GPT, "BERT": Diffusion, "DiT": Diffusion, "BlockBERT": BlockBERT}
 
-    load_fn   = {"AR":   load_ModernBERTDecoder, 
-                 "BERT": load_ModernBERT, 
-                 "DiT":  load_ModernBERT}
+    load_fn   = {"AR":        load_ModernBERTDecoder,
+                 "BERT":      load_ModernBERT,
+                 "DiT":       load_ModernBERT,
+                 "BlockBERT": load_ModernBERT}
 
     n_processes = 4
     device      = utils.utils.getDevice()
     caching_directory = config.caching_directory
+
+    requested_precision = config.training.get("precision", "auto")
+    precision_mode = precision.resolve_precision(device, requested_precision)   # bf16-mixed where native, else fp32
+    print(f"Device: {device} | precision: {precision_mode} "
+          f"(requested: {requested_precision})\n")
 
     tokenizer = AutoTokenizer.from_pretrained(
         "jhu-clsp/ettin-decoder-150m",
@@ -238,7 +368,12 @@ def main():
     # Dataset loading and train/validation split
     # -------------------------------------------------------------------------
 
-    dataset = load_smoltalk()
+    max_conversations = config.training.get("max_conversations", None)
+    if max_conversations:                                                       # each subset has its own cache folder:
+        caching_directory = os.path.join(                                       # the tokenized/grouped caches have
+            caching_directory, f"smoltalk_first{max_conversations}/")          # fixed names, they must not be reused
+    dataset = load_smoltalk(max_conversations,                                  # across different subsets
+                            os.path.join(caching_directory, "raw"))
 
     print("\n[DATASET SIZE]")
     print("Original conversations:", len(dataset))
@@ -264,6 +399,7 @@ def main():
         tokenizer,
         config.mode,
         n_processes,
+        answer_fill=config.diffusion.get("answer_fill", "pad"),                 # DiT: filler after the answer's EOS
     )
 
     tokenized = {}
@@ -291,8 +427,9 @@ def main():
             T       = config.backbone.T,
             T_ctx   = config.backbone.T_ctx,
             T_ans   = config.backbone.T_ans,
-            split_name="train",
-        )
+            split_name="validation",                                            # was "train": same cache file name as
+        )                                                                       # the training set, so the train cache
+                                                                                # was loaded back as validation data
 
     # -------------------------------------------------------------------------
     # Optional dataset subsets for debugging
@@ -385,6 +522,7 @@ def main():
         "AR": translate_weights_decoder,
         "BERT": translate_weights_encoder,
         "DiT": translate_weights_encoder,
+        "BlockBERT": translate_weights_encoder,
     }
 
     # test.test_model(backbone, tokenizer, mode)
@@ -399,6 +537,7 @@ def main():
                     'tokenizer':     data_manager.tokenizer,
                     'learning_rate': config.training.learning_rate,
                     'warmup_steps':  config.training.warmup_steps,
+                    'precision':     precision_mode,
                     }
 
     if mode in ["BERT", "DiT"]:                                                 # Diffusion-specific configuration
@@ -419,7 +558,14 @@ def main():
         model_kwargs.update({'masking_schedule': masking,
                              'T_ans':            config.backbone.T_ans})
 
-    if not config.checkpoint:
+    if mode == "BlockBERT":                                                     # BERT writing k answer tokens
+        model_kwargs.update({'T_ans':      config.backbone.T_ans,               # per forward pass
+                             'block_size': config.block.k})
+
+    if resume_path:                                                             # weights, optimizer, counters and data
+        model = MODELS[mode](**model_kwargs).to(device)                         # position come from resume_path in
+                                                                                # trainer.fit (config.checkpoint unused)
+    elif not config.checkpoint:
         hf_model = load_fn[mode]()                                              # load the hugging face model weights
 
         trasfer_weights(
@@ -429,6 +575,8 @@ def main():
             run_validation=True,
             show_layers=False,
         )
+        del hf_model                                                            # 0.6 GB of RAM otherwise held
+        gc.collect()                                                            # for the whole run
 
         model = MODELS[mode](**model_kwargs).to(device)
     else:
@@ -442,7 +590,9 @@ def main():
     # Checkpoint configuration
     # -------------------------------------------------------------------------
 
-    if config.checkpoint is not None:
+    if resume_path:
+        print(f"Resuming the run saved in: {resume_path}")
+    elif config.checkpoint is not None:
         print(f"Loaded checkpoint from: {config.checkpoint}")
 
     print("\n\n")
@@ -456,46 +606,68 @@ def main():
         checkpoint_prefix = (
             f"{mode}-{config.diffusion.corruption_type}"
         )
+    elif mode == "BlockBERT":
+        checkpoint_prefix = f"{mode}-k{config.block.k}"
     else:
         checkpoint_prefix = mode
 
-    checkpoint_callback = ModelCheckpoint(
-        dirpath="checkpoints",
+    checkpoint_callback = ModelCheckpoint(                                      # the 2 best by val_loss
+        dirpath=checkpoint_dir,
         filename=(
             checkpoint_prefix
-            + "-{epoch:02d}-{val_loss:.4f}"
+            + "-{epoch:02d}-{step}-{val_loss:.4f}"                              # several validations per epoch
         ),
         monitor="val_loss",
         save_top_k=2,
         mode="min",
-        save_last=True,
     )
+
+    last_ckpt = os.path.join(checkpoint_dir, "last.ckpt")
+    resume_callback = LastCheckpoint(                                           # last.ckpt: the resume point
+        dirpath=checkpoint_dir,                                                 # (training.resume=true), rewritten
+        every_n_train_steps=config.training.get("last_every_n_steps", 200),    # every n optimizer steps, at the end,
+    )                                                                           # after an error and on Ctrl-C
 
     # -------------------------------------------------------------------------
     # Training
     # -------------------------------------------------------------------------
-    # allow training only if set in the config
-    inference_only = config.get("inference_only", False)
 
     if not inference_only:
         print("\ntraining:")
 
+        callbacks = [checkpoint_callback,
+                     resume_callback,
+                     TrainDataPosition(train_loader)]                           # sampler position + RNG in checkpoints
+        if mode in ["BERT", "DiT", "BlockBERT"] and config.training.get("generation_monitor", True):
+            callbacks.append(GenerationMonitor(                                 # EOS rate of sampled answers,
+                tokenizer  =data_manager.tokenizer,                             # after every validation run
+                prompts    =TEST_PROMPTS,
+                val_dataset=val_process_tokens,
+            ))
+
         trainer = L.Trainer(
             max_epochs              =config.training.max_epochs,
+            max_time                =config.training.get("max_time", None),    # "DD:HH:MM:SS", stops cleanly
             accelerator             =device,
             devices                 =1,
+            precision               =precision_mode,
             enable_progress_bar     =True,
             limit_train_batches     =config.training.limit_train_batches,
             log_every_n_steps       =config.training.log_every_n_steps,
             accumulate_grad_batches =config.training.accumulate_grad_batches,
-            callbacks               =[checkpoint_callback],
+            callbacks               =callbacks,
+            val_check_interval      =config.training.get(                      # int: validate every n batches
+                                        "val_check_interval",
+                                        None,
+                                    ),
             limit_val_batches       =config.training.get(
                                         "limit_val_batches",
                                         1.0,
                                     ),
             gradient_clip_val       =1.0,
             gradient_clip_algorithm ="norm",
-        )
+            plugins                 =[AtomicCheckpointIO()],                    # checkpoints written atomically,
+        )                                                                       # without passing through RAM
 
         model.train()
 
@@ -503,7 +675,15 @@ def main():
             model=model,
             train_dataloaders=train_loader,
             val_dataloaders=val_loader,
+            ckpt_path=resume_path,                                              # None: a new run
         )
+
+        if os.path.isfile(last_ckpt):                                           # written by resume_callback inside
+            print(f"Final state in {last_ckpt}: python main.py --config_file "  # the loop (a save after fit() would
+                  f"{config_file} training.resume=true continues from it "      # not resume into more epochs)
+                  f"(e.g. with a larger training.max_time or max_epochs)")
+        if device == "cuda":
+            print(f"Peak GPU memory: {torch.cuda.max_memory_allocated() / 2**30:.2f} GiB")
 
     # -------------------------------------------------------------------------
     # Qualitative generation test
@@ -513,16 +693,7 @@ def main():
     model.eval()
     print('\nModel testing:')
 
-    test_prompts = [
-        "Can a dog fly?",
-        "What is the capital of France?",
-        "Explain gravity to a ten-year-old.",
-        "Write a Python function that computes the Fibonacci sequence.",
-        "Why is the sky blue?",
-        "What should someone consider before changing jobs?",
-        ]
-
-    for question in test_prompts:
+    for question in TEST_PROMPTS:
         text1 = f"User: {question}"
         text2 = "Assistant: "
 
@@ -550,7 +721,7 @@ def main():
                 temperature=0.6,
             )
 
-        else:  # DiT 
+        else:  # DiT, BlockBERT (num_steps unused: T_ans / k forward passes)
             generated = model.generate(
                 ids=inputs,
                 ans_start_idx=None,                                             # It will assume that all input is a question
@@ -558,16 +729,22 @@ def main():
                 temperature=0.8,
             )
 
+        answer = generated[0, inputs.shape[1]:]                                 # generated part only
+        eos_positions = torch.argwhere(answer == tokenizer.eos_token_id).flatten()
+        if len(eos_positions) > 0:
+            answer = answer[:eos_positions[0]]                                  # the answer ends at the first EOS
+
         print("\nQUESTION:", question)
         print("\n")
         print(tokenizer.decode(
-            generated[0],
+            answer,
             skip_special_tokens=True,
         ))
 
-        print(generated[0])
-        print(f"generated shape: {generated[0].shape}")
-        print(f"where eos: {torch.argwhere(generated[0]==tokenizer.eos_token_id) }")
+        print(f"\ngenerated shape: {generated[0].shape}")
+        print(f"first EOS of the answer: "
+              f"{eos_positions[0].item() if len(eos_positions) > 0 else 'none'} "
+              f"(#EOS = {len(eos_positions)})")
         print("-"*80)
 
 

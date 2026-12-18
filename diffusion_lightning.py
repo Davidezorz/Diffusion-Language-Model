@@ -11,6 +11,7 @@ import transformers
 
 import models.noise_schedule as noise_schedule
 import noise.masking_schedule as masking_schedule
+import utils.precision as precision
 
 
 LOG2 = math.log(2)
@@ -75,9 +76,11 @@ class Diffusion(L.LightningModule):
                  T_ans:             int,
                  learning_rate:     float = 5e-5,
                  warmup_steps:      int   = 1000,
-                ):
+                 precision:         str   = "32-true",                          # Lightning precision string, also
+                ):                                                              # used for sampling (see utils/precision.py)
         super().__init__()
         self.weights_folder = 'weights/' 
+        self.autocast_precision = precision
 
         self.tokenizer  = tokenizer
         self.V          = self.tokenizer.vocab_size
@@ -103,37 +106,24 @@ class Diffusion(L.LightningModule):
         self.valid_metrics = metrics.clone(prefix='val/')                       #  │ 
         self.test_metrics  = metrics.clone(prefix='test/')                      #  ╯
 
+        self.valid_content_nll = NLL()                                          # ◀┬ NLL on the answer tokens only
+        self.valid_content_nll.set_dtype(torch.float32)                         #  ╰ (up to the first EOS, no filler)
+
         self.noise = masking_schedule.noise
         self.masking_schedule = masking_schedule
 
         self.lr                = learning_rate
         self.warmup_steps      = warmup_steps
         self.sampling_eps      = 1e-3
-        
-        self.fast_forward_epochs  = None
-        self.fast_forward_batches = None
 
         self.antithetic_sampling = True
 
         self.IGNORE_IDX   = -100
         self.neg_infinity = -1000000.0
 
-
-    def on_save_checkpoint(self, checkpoint):
-        if hasattr(self.trainer.train_dataloader.sampler, 'state_dict'):
-            checkpoint['sampler_state'] = self.trainer.train_dataloader.sampler.state_dict()
-
-
-    def on_load_checkpoint(self, checkpoint):
-        if 'sampler_state' in checkpoint:
-            self.saved_sampler_state = checkpoint['sampler_state']
-
-
-    def on_train_start(self):
-        if hasattr(self, 'saved_sampler_state'):
-            self.trainer.train_dataloader.sampler.load_state_dict(self.saved_sampler_state)
-            del self.saved_sampler_state
-
+                                                                                # resuming inside an epoch (sampler
+                                                                                # position, RNG): utils/callbacks.py,
+                                                                                # TrainDataPosition
 
     def configure_optimizers(self):
         optimizer = torch.optim.AdamW(
@@ -218,6 +208,16 @@ class Diffusion(L.LightningModule):
             sync_dist=True,
         )
 
+        content_mask = self._content_mask(batch["output_ids"], losses.token_mask)
+        self.valid_content_nll.update(losses.nlls, content_mask)
+        self.log(
+            "val/content_nll",
+            self.valid_content_nll,
+            on_step=False,
+            on_epoch=True,
+            sync_dist=True,
+        )
+
         self.log(
             "val_loss",
             losses.loss,
@@ -264,6 +264,16 @@ class Diffusion(L.LightningModule):
             nlls=nlls,
             token_mask=loss_mask,
         )
+
+
+    def _content_mask(self, output_ids, loss_mask):
+        """Answer tokens up to and including the first EOS, i.e. the loss
+        positions without the filler (PAD or EOS) that follows it in the
+        answer block. The NLL on these positions is comparable across fill
+        layouts and with runs trained before the fill."""
+        is_eos = (output_ids == self.tokenizer.eos_token_id) & loss_mask
+        after_first_eos = (is_eos.cumsum(dim=-1) - is_eos.long()) > 0
+        return loss_mask & ~after_first_eos
 
 
     def _forward_pass_diffusion(self, input_ids, output_ids, 
@@ -348,13 +358,16 @@ class Diffusion(L.LightningModule):
         if sigma.ndim > 1:
             sigma = sigma.squeeze(-1)
 
-        logits = self.backbone(
-            x,
-            sigma,
-            seqlens=seqlens,
-        )
+        device_type = x.device.type
+        with precision.autocast(device_type, self.autocast_precision):         # low precision backbone; during fit
+            logits = self.backbone(                                             # Lightning already opened the same
+                x,                                                              # region, this one covers sampling
+                sigma,
+                seqlens=seqlens,
+            )
 
-        return self._subs_parameterization(logits=logits, xt=x)
+        with precision.fp32_region(device_type):                               # log-softmax / SUBS always in fp32
+            return self._subs_parameterization(logits=logits.float(), xt=x)
 
 
     def _subs_parameterization(self, logits, xt):
@@ -431,7 +444,8 @@ class Diffusion(L.LightningModule):
         eps=1e-5,
         temperature=1.0,
         evaluation_elements=None,
-        yield_step=False
+        yield_step=False,
+        stop_rule=False,
     ):
         """
         Generate a response conditioned on a prompt using reverse diffusion.
@@ -445,17 +459,58 @@ class Diffusion(L.LightningModule):
         and the sequence length passed to the backbone corresponds to the full
         generated sequence.
 
+        The answer block has T_ans slots: the model ends the answer with EOS and
+        fills the remaining slots with the filler it was trained with (PAD, or
+        EOS for answer_fill='eos'). In the returned sequence the answer ends at
+        its first EOS (a PAD before it counts as the end too) and every answer
+        slot after it is PAD: use the tokens up to the first EOS.
+
+        Stop rule (stop_rule=True, off by default): a stop token (EOS, or the PAD filler, "the
+        answer is already over") drawn at a slot that still has a [MASK] before
+        it is only tentative. Once every slot before the first stop token is
+        revealed, a tentative one goes back to [MASK], together with the stop
+        tokens after it, and is drawn again with the whole text before it in
+        view; only a stop token drawn that way ends the answer (a PAD becomes
+        the EOS). This sampler reveals many slots before the slots in front of
+        them, and a stop token drawn there used to cut the answer, often in
+        the middle of a sentence. An answer is finished once its first EOS has
+        no [MASK] before it: the slots after it are set to PAD, and the loop
+        ends as soon as every answer is finished. On both the EOS-fill and the
+        PAD-fill checkpoints it cut the early stops but ended more answers
+        mid-sentence than the plain sampler: stop tokens decided late leave
+        many slots to the final step.
+
         Args:
             ids: prompt tokens of shape (B, T_prompt)
-            n_tokens: number of answer tokens to generate
             num_steps: number of reverse diffusion steps
             eps: final diffusion time
             temperature: sampling temperature applied to the predicted logits
+            yield_step: if True, return an iterator over the intermediate
+                sequences (one per step, then the final one) instead of the
+                final tensor (used for streaming in the chat)
+            stop_rule: apply the stop rule above (False: plain MDLM sampler,
+                where every drawn token is kept)
 
         Returns:
-            tensor of shape (B, T_prompt + n_tokens) containing the prompt
+            tensor of shape (B, T_prompt + T_ans) containing the prompt
             followed by the generated answer.
         """
+        steps = self._generate_steps(ids, ans_start_idx, num_steps, eps,
+                                     temperature, evaluation_elements, stop_rule)
+        if yield_step:
+            return steps
+
+        x = None                                                                # This function must not contain
+        for x in steps:                                                         # `yield`: otherwise Python turns it
+            pass                                                                # into a generator and callers that
+        return x                                                                # expect a tensor get nothing back
+
+
+    @torch.no_grad()
+    def _generate_steps(self, ids, ans_start_idx, num_steps, eps,
+                        temperature, evaluation_elements, stop_rule=False):
+        """Reverse diffusion loop of `generate`, yielding the sequence after
+        every step and, last, the fully denoised sequence."""
         B, T_prompt = ids.shape
         device = ids.device
         
@@ -482,6 +537,7 @@ class Diffusion(L.LightningModule):
         timesteps = torch.linspace(1, eps, num_steps + 1, device=device)
         dt = (1 - eps) / num_steps
 
+        finished = torch.zeros(B, dtype=torch.bool, device=device)
         for i in range(num_steps):
             t = timesteps[i] * torch.ones(B, device=device)
             x_prev = x
@@ -494,7 +550,10 @@ class Diffusion(L.LightningModule):
                 ans_start_idx=ans_start_idx,
                 temperature  =temperature,
             )
-            if yield_step: yield x
+            if stop_rule:
+                x = self._apply_stop_rule(x_prev, x, gen_mask)
+                x, finished = self._close_finished(x, gen_mask)
+            yield x
             if evaluation_elements is not None:
                 evaluator, target_labels = evaluation_elements
                 last_hidden = self.backbone.last_hidden                         # B T C
@@ -507,20 +566,67 @@ class Diffusion(L.LightningModule):
                 skip_special_tokens=False,
             )
             print(res, end='\n----\n')"""
+            if finished.all():                                                  # every answer has its EOS with no
+                break                                                           # [MASK] before it: nothing left to do
 
-        t = timesteps[-1] * torch.ones(B, device=device)                     # final denoise step only on answer positions
-        sigma, _ = self.noise(t)
+        still_masked = gen_mask & (x == self.mask_index)                        # (revealed tokens are kept, SUBS)
+        if still_masked.any():
+            t = timesteps[-1] * torch.ones(B, device=device)                    # final denoise step only on answer positions
+            sigma, _ = self.noise(t)
 
-        seqlens = ans_start_idx + self.T_ans
-        final_logits = self.forward(x, sigma, seqlens) / temperature
+            seqlens = ans_start_idx + self.T_ans
+            final_logits = self.forward(x, sigma, seqlens) / temperature
 
-        final_tokens = final_logits.argmax(dim=-1)                              # last stpe unmask everything
-        x = torch.where(gen_mask, final_tokens, x)
+            final_tokens = final_logits.argmax(dim=-1)                          # last step: unmask what is left
+            x = torch.where(still_masked, final_tokens, x)
 
-        if yield_step: 
-            print(torch.argwhere(x==self.tokenizer.eos_token_id))
-            yield x
-        return x
+        x = torch.where(gen_mask & (x == self.tokenizer.pad_token_id),          # the answer ends at its first
+                        self.tokenizer.eos_token_id, x)                         # stop token (PAD = "already
+        x, _ = self._close_finished(x, gen_mask)                                # over"), PAD after it
+
+        yield x
+
+
+    def _apply_stop_rule(self, x_t, x_s, gen_mask):
+        """Stop rule for one reverse step x_t -> x_s (see `generate`).
+
+        A stop token (EOS, or the PAD filler) drawn at a slot that still had a
+        [MASK] before it (in x_t) is tentative: it stays, so the model keeps
+        writing the text before it as usual, but once every slot before the
+        first stop token is revealed, a tentative one is checked again: it and
+        the stop tokens after it go back to [MASK] and are drawn again, now
+        with the whole text before them in view. A stop token drawn with no
+        [MASK] before it ends the answer (a PAD there becomes the EOS)."""
+        eos, pad = self.tokenizer.eos_token_id, self.tokenizer.pad_token_id
+        was_masked = gen_mask & (x_t == self.mask_index)
+        open_t     = was_masked.long()
+        at_front   = (open_t.cumsum(dim=-1) - open_t) == 0                      # nothing masked before it (x_t)
+
+        is_stop    = gen_mask & ((x_s == eos) | (x_s == pad))
+        first_stop = is_stop & (is_stop.long().cumsum(dim=-1) == 1)
+        open_s     = (gen_mask & (x_s == self.mask_index)).long()
+        decision   = first_stop & ((open_s.cumsum(dim=-1) - open_s) == 0)       # the whole text before it is there
+
+        final   = decision & was_masked & at_front                              # drawn with that text in view
+        recheck = decision & ~final                                             # drawn ahead of the text
+        x_s = torch.where(is_stop & (recheck.long().cumsum(dim=-1) > 0),        # it and the stop tokens after it
+                          self.mask_index, x_s)                                 # are drawn again
+        return torch.where(final & (x_s == pad), eos, x_s)
+
+
+    def _close_finished(self, x, gen_mask):
+        """Stop rule: an answer is finished once its first EOS has no [MASK]
+        before it. The answer slots after that EOS are set to PAD (the filler),
+        so a finished answer no longer changes. Returns (x, finished (B,))."""
+        is_eos  = gen_mask & (x == self.tokenizer.eos_token_id)
+        is_mask = (gen_mask & (x == self.mask_index)).long()
+
+        first_eos = is_eos & (is_eos.long().cumsum(dim=-1) == 1)
+        closing   = first_eos & ((is_mask.cumsum(dim=-1) - is_mask) == 0)       # no [MASK] before the first EOS
+        after     = (closing.long().cumsum(dim=-1) - closing.long()) > 0        # the slots after it
+
+        x = torch.where(after & gen_mask, self.tokenizer.pad_token_id, x)
+        return x, closing.any(dim=-1)
 
 
     def _ddpm_update_conditional(

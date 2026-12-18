@@ -2,6 +2,8 @@ import torch
 import functools
 import os
 
+import datasets
+
 
 
 # ╭───────────────────────────────────────────────────────────────────────────╮
@@ -138,11 +140,15 @@ import os
 class DataManagerQA(DataManagerPreTrain):
 
     def __init__(self, caching_directory, tokenizer, 
-                 mode: str ='AR', n_processes: int = 1):
+                 mode: str ='AR', n_processes: int = 1, answer_fill: str = 'pad'):
         super().__init__(caching_directory, tokenizer, n_processes)
-        group_fn_dict = {'AR':   self.group_texts_ar,
-                         'BERT': self.group_texts_dit,
-                         'DiT':  self.group_texts_dit
+        if answer_fill not in ('pad', 'eos'):
+            raise ValueError(f"answer_fill must be 'pad' or 'eos', got {answer_fill!r}")
+        self.answer_fill = answer_fill                                          # DiT: filler after the answer's EOS
+        group_fn_dict = {'AR':        self.group_texts_ar,
+                         'BERT':      self.group_texts_dit,
+                         'DiT':       self.group_texts_dit,
+                         'BlockBERT': self.group_texts_dit,                     # same layout (and cache files)
 }
         self.group_texts = group_fn_dict[mode]
 
@@ -275,10 +281,38 @@ class DataManagerQA(DataManagerPreTrain):
         """ Chunk the text base on the context window (T_ctx+T_ans) given 
             T_ctx: is the maximum length for the context token containing
                    the pevious questions and answers
-            T_ans: is the context for the answer """
+            T_ans: is the context for the answer
+
+            Layout of every sample (length T_ctx + T_ans), answer_fill='pad':
+                [BOS] context | answer [EOS] [PAD] ... [PAD] | [PAD] ...
+                              ╰──────── T_ans slots ───────╯  hidden
+            The answer block is ALWAYS T_ans slots long, exactly like at
+            generation time, where the model denoises T_ans [MASK] slots
+            without knowing the answer length. The answer ends with ONE EOS
+            ("the answer ends here"); the free slots after it hold the filler
+            ("the answer is already over"), which is part of the loss and
+            visible to attention, so the model learns from the content where
+            the answer ends. Only the PADs after the block are excluded
+            (attention_mask = 0, label = IGNORE). [PAD] thus has two roles,
+            kept apart by the explicit attention_mask and labels: never build
+            an attention or loss mask from the PAD token id.
+
+            answer_fill='eos' fills the free slots with EOS (LLaDA's SFT
+            recipe): EOS then means both "ends here" and "already over", and
+            sampled answers stop too early (Rainbow Padding, arXiv 2510.03680;
+            VoidPadding, arXiv 2606.17999).
+
+            Before the fill, the slots after the answer were PAD with IGNORE
+            labels and hidden by the attention mask (seqlens): the model saw
+            the answer length through the attention window and learned
+            "EOS = last attended slot". generate() attends to all T_ans
+            slots, a window that in training only occurred for truncated
+            answers (no EOS), so the model never produced EOS. """
         in_blocks, label_blocks, attn_masks, ans_start_idxs = [], [], [], []
         IGNORE = -100
         PAD = self.tokenizer.pad_token_id
+        EOS = self.EOS
+        FILL = EOS if self.answer_fill == 'eos' else PAD                        # target_a already ends with EOS
 
         for turns in dataset["conversations"]:
             for target_idx in range(len(turns)):                                # Unroll: every answer becomes a target once
@@ -307,12 +341,14 @@ class DataManagerQA(DataManagerPreTrain):
                             break                                               # Stop if it doesn't fit cleanly
                             
                 ctx_ids = [self.BOS] + ctx_ids                                  # Cap the context with [BOS]/[CLS]
-                pads = T_ctx + T_ans - len(ctx_ids) - len(target_a)
+                fill = [FILL] * (T_ans - len(target_a))                         # Free answer slots -> filler (trained)
+                answer_block = target_a + fill                                  # Always T_ans tokens
+                pads = T_ctx - len(ctx_ids)                                     # Padding after the answer block
                 
                 # Assemble contiguous arrays
-                in_ids  = ctx_ids + target_a + [PAD] * pads
-                lbl_ids = [IGNORE] * len(ctx_ids) + target_a + [IGNORE] * pads
-                a_mask  = [1] * len(ctx_ids) + [1] * len(target_a) + [0] * pads
+                in_ids  = ctx_ids + answer_block + [PAD] * pads
+                lbl_ids = [IGNORE] * len(ctx_ids) + answer_block + [IGNORE] * pads
+                a_mask  = [1] * (len(ctx_ids) + T_ans) + [0] * pads
                 
                 in_blocks.append(in_ids)
                 label_blocks.append(lbl_ids)
@@ -333,18 +369,26 @@ class DataManagerQA(DataManagerPreTrain):
         if T_ans is None: raise ValueError("ERROR: T_ans not defined") 
 
         group_fn = functools.partial(self._group_dit, T_ctx=T_ctx, T_ans=T_ans)
-        cache_file = os.path.join(
-            self.caching_directory + "grouped/",
-            f"qa_dit_{split_name}_C{T_ctx}_A{T_ans}.arrow",
+        cache_file = os.path.join(                                              # "_padfill" / "_eosfill": one cache
+            self.caching_directory + "grouped/",                                # per layout, never reuse another one
+            f"qa_dit_{split_name}_C{T_ctx}_A{T_ans}_{self.answer_fill}fill.arrow",
         )
         os.makedirs(os.path.dirname(cache_file), exist_ok=True)
+
+        features = datasets.Features({                                          # compact on disk (~2.7x smaller
+            'input_ids':      datasets.Sequence(datasets.Value('int32')),       # than int64); the torch format
+            'output_ids':     datasets.Sequence(datasets.Value('int32')),       # still returns int64 tensors
+            'attention_mask': datasets.Sequence(datasets.Value('int8')),
+            'ans_start_idx':  datasets.Value('int32'),
+        })
 
         return dataset.map(group_fn, 
                            batched=True, 
                            num_proc=self.n_processes, 
-                           remove_columns=dataset.column_names,   # <--- ADD THIS
+                           remove_columns=dataset.column_names,
                            load_from_cache_file=True, 
                            cache_file_name=cache_file, 
+                           features=features,
                            desc='Grouping DiT')
 
 
