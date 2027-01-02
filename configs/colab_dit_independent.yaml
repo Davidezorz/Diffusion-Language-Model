@@ -1,0 +1,69 @@
+# Colab A100 / multi-platform config: DiT with independent (vanilla MDLM) masking.
+# Full Diffusion Model (Full DM) endpoint of the representation-geometry spectrum.
+# Starts from the pretrained Ettin-150M encoder (jhu-clsp/ettin-encoder-150m).
+#
+# Colab Pro (A100 40GB/80GB, bf16-mixed, no gradient accumulation):
+#   python main.py --config_file configs/colab_dit_independent.yaml \
+#       training.checkpoint_dir=/content/drive/MyDrive/dlm_runs/dit_independent \
+#       training.log_dir=/content/drive/MyDrive/dlm_runs/dit_independent
+#
+# Resume after disconnect or max_time:
+#   python main.py --config_file configs/colab_dit_independent.yaml \
+#       training.checkpoint_dir=/content/drive/MyDrive/dlm_runs/dit_independent \
+#       training.log_dir=/content/drive/MyDrive/dlm_runs/dit_independent \
+#       training.resume=true
+#
+# Smaller GPU (e.g. L4/T4/RTX 8GB): re-enable gradient accumulation to keep effective batch = 16:
+#   python main.py --config_file configs/colab_dit_independent.yaml --grad_accum \
+#       backbone.B=2 training.accumulate_grad_batches=8 training.val_check_interval=2400
+
+mode: "DiT"                         # AR | DiT | BlockBERT
+caching_directory: ".data/"
+checkpoint: null                    # null: load pretrained jhu-clsp/ettin-encoder-150m
+inference_only: false
+
+backbone:
+    B: 16                           # fits comfortably in ~22 GB on A100 (40GB) in bf16-mixed
+    T: 768                          # unused for DiT
+    T_ctx: 768                      # context window
+    T_ans: 256                      # denoising answer window (total seq = 1024)
+    C: 768                          # Ettin-150M hidden dim
+    N: 22                           # Ettin-150M layers
+    H: 12                           # Ettin-150M attention heads
+
+training:
+    max_epochs: 3
+    max_time: "00:06:00:00"         # stops cleanly and writes last.ckpt (raise to continue on resume)
+    checkpoint_dir: "checkpoints/colab_dit_independent"
+    log_dir: null                   # set to a persistent Drive path on Colab to keep logs + generations.log
+    resume: false                   # true: resume from <checkpoint_dir>/last.ckpt
+    last_every_n_steps: 200         # periodic atomic last.ckpt every 200 optimizer steps
+    limit_train_batches: 1.0
+    limit_val_batches: 1.0
+    val_check_interval: 300         # 300 batches = 300 optimizer steps = 4800 samples (with B=16, accum=1)
+
+    precision: "auto"               # bf16-mixed on A100/L4/Ampere+, 32-true elsewhere
+    use_grad_accum: false           # disabled for A100 (effective batch = B = 16)
+    accumulate_grad_batches: 1
+    num_workers: null               # auto: min(4, cpu_count)
+
+    max_conversations: 40000        # streamed subset of HuggingFaceTB/smoltalk (shared across all 4 models)
+    generation_monitor: true        # samples answers + EOS stats after every validation
+
+    log_every_n_steps: 10
+    debug_subset_size: null
+    validation_subset_size: 500
+    validation_fraction: 0.05
+    seed: 42
+
+    learning_rate: 0.00005
+    warmup_steps: 200
+
+diffusion:
+    noise_schedule: "loglinear"
+    corruption_type: "independent"  # pure MDLM (k -> 0)
+    position_gamma: 0.2
+    position_loss_weighting: false
+    sigmoid_k: null
+    calibrated_sigmoid: true
+    answer_fill: "pad"              # PAD filler after EOS (avoids early-stop bias of EOS-fill)

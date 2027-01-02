@@ -181,9 +181,15 @@ class AtomicCheckpointIO(TorchCheckpointIO):
             with open(tmp, "wb") as f:
                 torch.save(checkpoint, f)                                       # streamed, tensor by tensor
                 f.flush()
-                os.fsync(f.fileno())                                            # on disk before the rename
+                try:
+                    os.fsync(f.fileno())                                        # on disk before the rename
+                except OSError:
+                    pass                                                        # some FUSE mounts (e.g. Drive) skip fsync
                 if hasattr(os, "posix_fadvise"):                                # its pages are clean now: free
-                    os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)  # them (Linux, macOS has none)
+                    try:
+                        os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)  # them (Linux, macOS has none)
+                    except OSError:
+                        pass                                                    # unsupported on some FUSE mounts (Colab Drive)
             os.replace(tmp, path)                                               # atomic (same file system)
         except BaseException:                                                   # also Ctrl-C during the write
             if os.path.exists(tmp):
@@ -335,9 +341,12 @@ class TrainDataPosition(L.Callback):
 
     def on_train_batch_start(self, trainer, pl_module, batch, batch_idx):
         if self.resume_rng is not None:                                         # first batch after a resume
-            torch.set_rng_state(self.resume_rng["torch_rng"])
-            if self.resume_rng["cuda_rng"] and torch.cuda.is_available():
-                torch.cuda.set_rng_state_all(self.resume_rng["cuda_rng"])
+            torch_rng = self.resume_rng["torch_rng"]
+            if torch_rng is not None:
+                torch.set_rng_state(torch_rng.cpu().to(torch.uint8))
+            cuda_rng = self.resume_rng["cuda_rng"]
+            if cuda_rng and torch.cuda.is_available() and len(cuda_rng) == torch.cuda.device_count():
+                torch.cuda.set_rng_state_all([s.cpu().to(torch.uint8) for s in cuda_rng])
             self.resume_rng = None
         self.batch_start_rng = self._rng_states()                               # a few KB, no GPU sync
 

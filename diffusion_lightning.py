@@ -27,15 +27,6 @@ LOG2 = math.log(2)
 │ ╰─• V        ▶ vocabulary size                                                 │
 ╰────────────────────────────────────────────────────────────────────────────────╯
 """
-from transformers import (
-    AutoModelForCausalLM,
-    AutoModelForMaskedLM,
-    AutoTokenizer,
-)
-tokenizer = AutoTokenizer.from_pretrained(
-        "jhu-clsp/ettin-decoder-150m",
-    )
-
 # ╭──────────────────────────────────────────────────────────────────────────────╮
 # │                                     Loss                                     │
 # ╰──────────────────────────────────────────────────────────────────────────────╯
@@ -92,8 +83,7 @@ class Diffusion(L.LightningModule):
             self.mask_index = self.V                                            #  │ if it is not already
             self.V += 1                                                         #  ╰ defined
 
-        self.backbone = backbone                                                # ◀┬ Neural Network
-        self.backbone.load(folder=self.weights_folder)                          # ◀╯ initialization
+        self.backbone = backbone                                                # ◀─ Neural Network
 
         metrics = torchmetrics.MetricCollection({                               # ◀┬ Metrics 
         'nll': NLL(),                                                           #  │ initialization 

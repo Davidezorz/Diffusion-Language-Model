@@ -13,7 +13,9 @@ import datasets
 
 class DataManagerPreTrain():
     def __init__(self, caching_directory, tokenizer, n_processes: int = 1):
-        if n_processes<=1: n_processes=1; print(f'using {n_processes} cpu')
+        n_processes = max(0, int(n_processes))
+        if n_processes <= 1:
+            print(f'using {n_processes} dataloader workers (map num_proc={max(1, n_processes)})')
 
         self.caching_directory = caching_directory
         self.tokenizer = tokenizer
@@ -22,6 +24,7 @@ class DataManagerPreTrain():
         self.BOS = self.tokenizer.encode(self.tokenizer.bos_token, 
                                          add_special_tokens=False)[0]
         self.n_processes = n_processes
+        self.map_proc = max(1, n_processes)
 
         if self.tokenizer.pad_token is None:
             self.tokenizer.add_special_tokens({'pad_token': '<PAD>'})
@@ -51,7 +54,7 @@ class DataManagerPreTrain():
         tokenized_dataset = dataset.map(
             self._tokenize,
             batched=True,
-            num_proc=self.n_processes,
+            num_proc=self.map_proc,
             remove_columns=["text"],
             desc="Tokenizing",
             load_from_cache_file=False,
@@ -101,7 +104,7 @@ class DataManagerPreTrain():
         chunked_dataset = dataset.map(
             group_texts,
             batched=True,
-            num_proc=self.n_processes,
+            num_proc=self.map_proc,
             load_from_cache_file=False,
             cache_file_name=cache_file, 
             desc='Grouping'
@@ -120,7 +123,7 @@ class DataManagerPreTrain():
             pin_memory=True,
             shuffle=shuffle,
             sampler=sampler,
-            persistent_workers=True)
+            persistent_workers=self.n_processes > 0)
         
         train_loader.tokenizer = self.tokenizer
         return train_loader
@@ -201,7 +204,7 @@ class DataManagerQA(DataManagerPreTrain):
         return dataset.map(
             self._tokenize,
             batched=True,
-            num_proc=self.n_processes,
+            num_proc=self.map_proc,
             remove_columns=dataset.column_names,                                # Clean slate
             desc="Tokenizing QA strings",
             load_from_cache_file=True,
@@ -267,7 +270,7 @@ class DataManagerQA(DataManagerPreTrain):
 
         return dataset.map(group_fn, 
                            batched=True, 
-                           num_proc=self.n_processes, 
+                           num_proc=self.map_proc, 
                            remove_columns=dataset.column_names,   # <--- ADD THIS
                            load_from_cache_file=True, 
                            cache_file_name=cache_file, 
@@ -384,7 +387,7 @@ class DataManagerQA(DataManagerPreTrain):
 
         return dataset.map(group_fn, 
                            batched=True, 
-                           num_proc=self.n_processes, 
+                           num_proc=self.map_proc, 
                            remove_columns=dataset.column_names,
                            load_from_cache_file=True, 
                            cache_file_name=cache_file, 

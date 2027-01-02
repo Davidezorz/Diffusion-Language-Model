@@ -1,0 +1,60 @@
+# Colab A100 / multi-platform config: Autoregressive (AR) baseline.
+# Full Autoregressive (Full AR) endpoint of the representation-geometry spectrum.
+# Starts from the pretrained Ettin-150M decoder (jhu-clsp/ettin-decoder-150m).
+#
+# Colab Pro (A100 40GB/80GB, bf16-mixed, no gradient accumulation):
+#   python main.py --config_file configs/colab_ar.yaml \
+#       training.checkpoint_dir=/content/drive/MyDrive/dlm_runs/ar \
+#       training.log_dir=/content/drive/MyDrive/dlm_runs/ar
+#
+# Resume after disconnect or max_time:
+#   python main.py --config_file configs/colab_ar.yaml \
+#       training.checkpoint_dir=/content/drive/MyDrive/dlm_runs/ar \
+#       training.log_dir=/content/drive/MyDrive/dlm_runs/ar \
+#       training.resume=true
+#
+# Smaller GPU (e.g. L4/T4/RTX 8GB):
+#   python main.py --config_file configs/colab_ar.yaml --grad_accum \
+#       backbone.B=2 training.accumulate_grad_batches=8 training.val_check_interval=2400
+
+mode: "AR"                          # AR | DiT | BlockBERT
+caching_directory: ".data/"
+checkpoint: null                    # null: load pretrained jhu-clsp/ettin-decoder-150m
+inference_only: false
+
+backbone:
+    B: 16                           # fits comfortably on A100 (40GB) in bf16-mixed
+    T: 768                          # context window for AR sequence chunks
+    T_ctx: 768                      # unused by AR chunker (kept for consistency)
+    T_ans: 256                      # qualitative generation length at the end of main.py
+    C: 768                          # Ettin-150M hidden dim
+    N: 22                           # Ettin-150M layers
+    H: 12                           # Ettin-150M attention heads
+
+training:
+    max_epochs: 3
+    max_time: "00:06:00:00"         # stops cleanly and writes last.ckpt (raise to continue on resume)
+    checkpoint_dir: "checkpoints/colab_ar"
+    log_dir: null                   # set to a persistent Drive path on Colab to keep logs
+    resume: false                   # true: resume from <checkpoint_dir>/last.ckpt
+    last_every_n_steps: 200         # periodic atomic last.ckpt every 200 optimizer steps
+    limit_train_batches: 1.0
+    limit_val_batches: 1.0
+    val_check_interval: 300         # 300 batches = 300 optimizer steps = 4800 samples (with B=16, accum=1)
+
+    precision: "auto"               # bf16-mixed on A100/L4/Ampere+, 32-true elsewhere
+    use_grad_accum: false           # disabled for A100 (effective batch = B = 16)
+    accumulate_grad_batches: 1
+    num_workers: null               # auto: min(4, cpu_count)
+
+    max_conversations: 40000        # streamed subset of HuggingFaceTB/smoltalk (shared across all 4 models)
+    generation_monitor: false       # GenerationMonitor is for DiT / BlockBERT
+
+    log_every_n_steps: 10
+    debug_subset_size: null
+    validation_subset_size: 500
+    validation_fraction: 0.05
+    seed: 42
+
+    learning_rate: 0.00005
+    warmup_steps: 200

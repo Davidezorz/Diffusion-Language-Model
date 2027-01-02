@@ -1,0 +1,74 @@
+# 30-minute small-dataset, small-context test config for validating training & checkpoints.
+# Uses 4,000 streamed smoltalk conversations (~0.4% of smoltalk, ~7 MB download) and a
+# compact context window (T_ctx=256, T_ans=128 -> 384 tokens total; T=384 for AR).
+#
+# Run any of the 4 target models with a one-line override:
+#   # 1) DiT moving_sigmoid k=15 (default):
+#   python main.py --config_file configs/colab_test_30min.yaml
+#
+#   # 2) DiT moving_sigmoid k=5:
+#   python main.py --config_file configs/colab_test_30min.yaml \
+#       diffusion.sigmoid_k=5 training.checkpoint_dir=checkpoints/test_30min_sigmoid_k5
+#
+#   # 3) DiT independent:
+#   python main.py --config_file configs/colab_test_30min.yaml \
+#       diffusion.corruption_type=independent training.checkpoint_dir=checkpoints/test_30min_independent
+#
+#   # 4) AR:
+#   python main.py --config_file configs/colab_test_30min.yaml \
+#       mode=AR training.checkpoint_dir=checkpoints/test_30min_ar
+#
+# Local 8 GB GPU (RTX 2070 SUPER): enable grad accumulation with smaller B:
+#   python main.py --config_file configs/colab_test_30min.yaml --grad_accum \
+#       backbone.B=4 training.accumulate_grad_batches=4 training.val_check_interval=200
+
+mode: "DiT"                         # AR | DiT | BlockBERT
+caching_directory: ".data/"
+checkpoint: null                    # null: load pretrained Ettin-150M encoder/decoder
+inference_only: false
+
+backbone:
+    B: 16                           # A100 default (no grad accum); override to B=4 + --grad_accum on 8 GB GPU
+    T: 384                          # small AR context window
+    T_ctx: 256                      # small DiT context window
+    T_ans: 128                      # small DiT answer window (total seq = 384)
+    C: 768                          # Ettin-150M hidden dim
+    N: 22                           # Ettin-150M layers
+    H: 12                           # Ettin-150M attention heads
+
+training:
+    max_epochs: 10                  # max_time stops the run cleanly at 30 minutes
+    max_time: "00:00:30:00"         # 30-minute cap; writes last.ckpt cleanly on exit
+    checkpoint_dir: "checkpoints/test_30min_sigmoid_k15"
+    log_dir: null
+    resume: false                   # set training.resume=true to verify seamless continuation
+    last_every_n_steps: 50          # frequent last.ckpt writes to verify periodic checkpointing
+    limit_train_batches: 1.0
+    limit_val_batches: 1.0
+    val_check_interval: 100         # validate & save top-2 checkpoints every 100 batches
+
+    precision: "auto"               # bf16-mixed on A100/Ampere+, 32-true elsewhere
+    use_grad_accum: false
+    accumulate_grad_batches: 1
+    num_workers: null               # auto: min(4, cpu_count)
+
+    max_conversations: 4000         # ~0.4% of smoltalk (~7 MB streamed, cached in .data/smoltalk_first4000/)
+    generation_monitor: true
+
+    log_every_n_steps: 5
+    debug_subset_size: null
+    validation_subset_size: 200
+    validation_fraction: 0.05
+    seed: 42
+
+    learning_rate: 0.00005
+    warmup_steps: 50
+
+diffusion:
+    noise_schedule: "loglinear"
+    corruption_type: "moving_sigmoid"
+    position_gamma: 0.2
+    position_loss_weighting: false
+    sigmoid_k: 15
+    calibrated_sigmoid: true
+    answer_fill: "pad"

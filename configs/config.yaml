@@ -27,6 +27,7 @@ training:
     max_time: null                  # "DD:HH:MM:SS": stop after this much training (final state in <checkpoint_dir>/last.ckpt)
                                     #   it counts the time of the resumed runs too: raise it to train longer after a resume
     checkpoint_dir: "checkpoints"   # where the top-2 (by val_loss) and last.ckpt are written
+    log_dir: null                   # Lightning default_root_dir (null -> ".", i.e. lightning_logs/)
     resume: false                   # false: new run (refused if <checkpoint_dir>/last.ckpt exists)
                                     # true:  continue the run in <checkpoint_dir>/last.ckpt, from the batch where it stopped
                                     # <path>: continue the run saved in that .ckpt
@@ -51,7 +52,9 @@ training:
     validation_subset_size: 500
 
     validation_fraction: 0.05
-    accumulate_grad_batches: 8
+    use_grad_accum: true            # false (or --no_grad_accum): disable accumulation (1) for large-VRAM GPUs (A100/H100)
+    accumulate_grad_batches: 8      # micro-batches per optimizer step (ignored when use_grad_accum: false)
+    num_workers: null               # null: auto min(4, cpu_count); set 0 to disable multiprocessing
     seed: 42
 
     learning_rate: 0.00005

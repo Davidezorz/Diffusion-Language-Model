@@ -214,6 +214,16 @@ def load_config(argv=None):
                "e.g. training.max_epochs=2 block.k=8")
     parser.add_argument("-c", "--config_file", "-config_file", default=DEFAULT_CONFIG,
                         metavar="FILE", help="YAML config file (default: %(default)s)")
+    accum_group = parser.add_mutually_exclusive_group()
+    accum_group.add_argument("--grad_accum", "--grad-accum", dest="use_grad_accum",
+                             action="store_true", default=None,
+                             help="Enable gradient accumulation (uses training.accumulate_grad_batches)")
+    accum_group.add_argument("--no_grad_accum", "--no-grad-accum", dest="use_grad_accum",
+                             action="store_false",
+                             help="Disable gradient accumulation (forces accumulate_grad_batches=1)")
+    parser.add_argument("--accumulate_grad_batches", "--accumulate-grad-batches",
+                        type=int, default=None, metavar="N",
+                        help="Number of micro-batches per optimizer step (1 disables accumulation)")
     args, overrides = parser.parse_known_args(argv)
 
     not_overrides = [arg for arg in overrides if "=" not in arg]
@@ -231,7 +241,31 @@ def load_config(argv=None):
         if OmegaConf.select(config, key, default=absent) is absent:
             print(f"WARNING: {key} is not in {args.config_file}: check its spelling")
 
-    return args.config_file, OmegaConf.merge(config, OmegaConf.from_dotlist(overrides))
+    merged = OmegaConf.merge(config, OmegaConf.from_dotlist(overrides))
+    if args.use_grad_accum is not None:
+        merged.training.use_grad_accum = args.use_grad_accum
+    if args.accumulate_grad_batches is not None:
+        merged.training.accumulate_grad_batches = args.accumulate_grad_batches
+        if args.use_grad_accum is None:
+            merged.training.use_grad_accum = args.accumulate_grad_batches > 1
+
+    return args.config_file, merged
+
+
+def resolve_accumulate_grad_batches(training_cfg):
+    """Return effective accumulate_grad_batches >= 1 from config.training.
+
+    training.use_grad_accum:
+      false -> always 1 (gradient accumulation disabled, e.g. on A100/H100)
+      true (or omitted, for backwards compatibility with older configs) ->
+        max(1, int(training.accumulate_grad_batches)) if set, else 1.
+    """
+    use_grad_accum = training_cfg.get("use_grad_accum", True)
+    raw = training_cfg.get("accumulate_grad_batches", 1)
+    if not use_grad_accum or raw in (None, False):
+        return 1
+    accum = int(raw)
+    return accum if accum > 1 else 1
 
 
 # ╭───────────────────────────────────────────────────────────────────────────╮
@@ -314,6 +348,9 @@ def main():
     checkpoint_dir = config.training.get("checkpoint_dir", "checkpoints")
     resume_path    = None if inference_only else find_resume_checkpoint(        # checked before the slow data
         config.training.get("resume", False), checkpoint_dir, config_file)      # loading
+    accumulate_grad_batches = resolve_accumulate_grad_batches(config.training)
+    eff_batch = config.backbone.B * accumulate_grad_batches
+    accum_status = "enabled" if accumulate_grad_batches > 1 else "disabled"
 
     print(textwrap.dedent(f"""
     ======================================================
@@ -333,7 +370,7 @@ def main():
     Warmup             : {config.training.warmup_steps}
     Epochs             : {config.training.max_epochs}
     Batch size         : {config.backbone.B}
-    Gradient accum.    : {config.training.accumulate_grad_batches}
+    Gradient accum.    : {accumulate_grad_batches} ({accum_status}, effective batch = {eff_batch})
 
     ======================================================
     """)
@@ -347,7 +384,8 @@ def main():
                  "DiT":       load_ModernBERT,
                  "BlockBERT": load_ModernBERT}
 
-    n_processes = 4
+    cfg_workers = config.training.get("num_workers", None)
+    n_processes = min(4, os.cpu_count() or 1) if cfg_workers is None else int(cfg_workers)
     device      = utils.utils.getDevice()
     caching_directory = config.caching_directory
 
@@ -394,12 +432,13 @@ def main():
     # Tokenization and sequence grouping
     # -------------------------------------------------------------------------
 
+    answer_fill = OmegaConf.select(config, "diffusion.answer_fill", default="pad")
     data_manager = DataManagerQA(
         caching_directory,
         tokenizer,
         config.mode,
         n_processes,
-        answer_fill=config.diffusion.get("answer_fill", "pad"),                 # DiT: filler after the answer's EOS
+        answer_fill=answer_fill,                                                # DiT: filler after the answer's EOS
     )
 
     tokenized = {}
@@ -603,9 +642,13 @@ def main():
         )
 
     if mode in ["BERT", "DiT"]:
-        checkpoint_prefix = (
-            f"{mode}-{config.diffusion.corruption_type}"
-        )
+        corr = config.diffusion.corruption_type
+        if corr == "moving_sigmoid" and config.diffusion.get("sigmoid_k") is not None:
+            checkpoint_prefix = f"{mode}-{corr}-k{config.diffusion.sigmoid_k}"
+        elif corr == "position" and config.diffusion.get("position_gamma") is not None:
+            checkpoint_prefix = f"{mode}-{corr}-g{config.diffusion.position_gamma}"
+        else:
+            checkpoint_prefix = f"{mode}-{corr}"
     elif mode == "BlockBERT":
         checkpoint_prefix = f"{mode}-k{config.block.k}"
     else:
@@ -645,21 +688,32 @@ def main():
                 val_dataset=val_process_tokens,
             ))
 
+        val_check_interval = config.training.get("val_check_interval", None)
+        limit_train_batches = config.training.limit_train_batches
+        if isinstance(val_check_interval, int):
+            total_batches = len(train_loader)
+            if isinstance(limit_train_batches, int):
+                eff_batches = min(total_batches, limit_train_batches)
+            else:
+                eff_batches = int(total_batches * float(limit_train_batches))
+            if val_check_interval > eff_batches:
+                print(f"WARNING: val_check_interval ({val_check_interval}) > training batches per epoch "
+                      f"({eff_batches}); validating once per epoch instead.")
+                val_check_interval = None
+
         trainer = L.Trainer(
+            default_root_dir        =config.training.get("log_dir", None) or ".",
             max_epochs              =config.training.max_epochs,
             max_time                =config.training.get("max_time", None),    # "DD:HH:MM:SS", stops cleanly
             accelerator             =device,
             devices                 =1,
             precision               =precision_mode,
             enable_progress_bar     =True,
-            limit_train_batches     =config.training.limit_train_batches,
+            limit_train_batches     =limit_train_batches,
             log_every_n_steps       =config.training.log_every_n_steps,
-            accumulate_grad_batches =config.training.accumulate_grad_batches,
+            accumulate_grad_batches =accumulate_grad_batches,
             callbacks               =callbacks,
-            val_check_interval      =config.training.get(                      # int: validate every n batches
-                                        "val_check_interval",
-                                        None,
-                                    ),
+            val_check_interval      =val_check_interval,
             limit_val_batches       =config.training.get(
                                         "limit_val_batches",
                                         1.0,
@@ -717,7 +771,7 @@ def main():
         if mode == "AR":
             generated = model.generate(
                 inputs,
-                n_tokens=256,
+                n_tokens=config.backbone.get("T_ans", 256),
                 temperature=0.6,
             )
 
