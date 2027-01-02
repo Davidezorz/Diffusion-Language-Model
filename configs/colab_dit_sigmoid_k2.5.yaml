@@ -31,7 +31,7 @@ backbone:
 
 training:
     max_epochs: 3
-    max_time: "00:06:00:00"         # stops cleanly and writes last.ckpt (raise to continue on resume)
+    max_time: "00:11:30:00"         # 11h30m safety cap (below Colab's 12h limit); cleanly writes last.ckpt
     checkpoint_dir: "checkpoints/colab_dit_sigmoid_k2.5"
     log_dir: null                   # set to a persistent Drive path on Colab to keep logs + generations.log
     resume: false                   # true: resume from <checkpoint_dir>/last.ckpt
