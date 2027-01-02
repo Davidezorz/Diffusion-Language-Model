@@ -43,7 +43,7 @@ training:
                                     #   32-true otherwise (MPS, CPU, older GPUs where bf16 is only emulated).
                                     #   On RTX 20xx (capability 7.5) "16-mixed" is the one using the tensor cores.
     max_conversations: null         # N: stream only the first N smoltalk conversations (no full download)
-                                    # null: train[:25%] (downloads the whole ~2 GB dataset)
+                                    # null: full train split (~1M conversations, ~2 GB parquet; or set dataset_split)
     generation_monitor: true        # DiT: sample answers after each validation, log the EOS rate
 
     log_every_n_steps: 1

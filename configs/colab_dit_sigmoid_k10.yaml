@@ -41,7 +41,7 @@ training:
     accumulate_grad_batches: 1
     num_workers: null               # auto: min(4, cpu_count)
 
-    max_conversations: 40000        # streamed subset of HuggingFaceTB/smoltalk (shared across all 4 models)
+    max_conversations: null         # null: full HuggingFaceTB/smoltalk train split (~1M conversations)
     generation_monitor: true        # samples answers + EOS stats after every validation
 
     log_every_n_steps: 10

@@ -76,10 +76,10 @@ def load_shakespeare(caching_directory,
 
     return dataset
 
-def load_smoltalk(max_conversations=None, subset_dir=None):
+def load_smoltalk(max_conversations=None, subset_dir=None, cache_dir=".data", split="train"):
     """
-    max_conversations=None: first 25% of the train split. NOTE: this downloads
-        the whole dataset (~2 GB of parquet) and converts it to arrow first.
+    max_conversations=None: loads `split` (default: full "train" split, ~1M
+        conversations; ~2 GB of parquet downloaded once into `cache_dir`).
     max_conversations=N: the train split is STREAMED and only its first N
         conversations are downloaded (~1.8 MB per 1000) and saved in
         `subset_dir`; later runs load them from there. The parquet shards are
@@ -89,8 +89,8 @@ def load_smoltalk(max_conversations=None, subset_dir=None):
     if not max_conversations:
         return datasets.load_dataset("HuggingFaceTB/smoltalk",
                                      "all",
-                                     split="train[:25%]",                       # TODO: change it back to 'train'
-                                     cache_dir=".data"
+                                     split=split,
+                                     cache_dir=cache_dir
                                     )
 
     if os.path.isdir(subset_dir):
@@ -407,11 +407,17 @@ def main():
     # -------------------------------------------------------------------------
 
     max_conversations = config.training.get("max_conversations", None)
+    dataset_split_name = config.training.get("dataset_split", "train")
+    raw_cache_root = caching_directory
     if max_conversations:                                                       # each subset has its own cache folder:
         caching_directory = os.path.join(                                       # the tokenized/grouped caches have
-            caching_directory, f"smoltalk_first{max_conversations}/")          # fixed names, they must not be reused
-    dataset = load_smoltalk(max_conversations,                                  # across different subsets
-                            os.path.join(caching_directory, "raw"))
+            caching_directory, f"smoltalk_first{max_conversations}/")           # fixed names, they must not be reused
+    elif dataset_split_name == "train":                                         # across different subsets
+        caching_directory = os.path.join(caching_directory, "smoltalk_full/")
+    dataset = load_smoltalk(max_conversations,
+                            os.path.join(caching_directory, "raw"),
+                            cache_dir=raw_cache_root,
+                            split=dataset_split_name)
 
     print("\n[DATASET SIZE]")
     print("Original conversations:", len(dataset))
